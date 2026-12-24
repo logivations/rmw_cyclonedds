@@ -184,12 +184,12 @@ struct Cdds
      entities are attached to a waitset */
   dds_entity_t gc_for_empty_waitset;
 
-  /* set of waitsets protected by lock, used to invalidate all waitsets caches when an entity is
-     deleted */
-  std::unordered_set<CddsWaitset *> waitsets;
+  /* number of existing waitsets, protected by lock: gc_for_empty_waitset exists while there are
+     any */
+  size_t waitset_count;
 
   Cdds()
-  : gc_for_empty_waitset(0)
+  : gc_for_empty_waitset(0), waitset_count(0)
   {}
 };
 
@@ -197,13 +197,12 @@ struct Cdds
    prevent its destructor from running prior to last use by some other component in the
    system.  E.g., some rclcpp tests (at the time of this commit) drop a guard condition in
    a global destructor, but (at least) on Windows the Cyclone RMW global dtors run before
-   the global dtors of that test, resulting in rmw_destroy_guard_condition() attempting to
-   use the already destroyed "Cdds::waitsets".
+   the global dtors of that test, resulting in the RMW function called there attempting to
+   use the already destroyed state.
 
-   The memory leak this causes is minor (an empty map of domains and an empty set of
-   waitsets) and by definition only once.  The alternative of elimating it altogether or
-   tying its existence to init/shutdown is problematic because this state is used across
-   domains and contexts.
+   The memory leak this causes is minor (an empty map of domains) and by definition only
+   once.  The alternative of elimating it altogether or tying its existence to init/shutdown
+   is problematic because this state is used across domains and contexts.
 
    The only practical alternative I see is to extend Cyclone's run-time state (which is
    managed correctly for these situations), but it is not Cyclone's responsibility to work
@@ -214,7 +213,26 @@ static Cdds & gcdds()
   return *x;
 }
 
-struct CddsEntity
+/* Anything rmw_wait can attach to a waitset.  The uid identifies the object in the cache of a
+   waitset: unlike its address, or its (randomly chosen) DDS handle, it is never used again after
+   the object has been deleted, so a stale cache entry can never match another object. */
+struct CddsWaitable
+{
+  const uint64_t uid;
+
+  CddsWaitable()
+  : uid(next_uid())
+  {}
+
+private:
+  static uint64_t next_uid()
+  {
+    static std::atomic<uint64_t> next{0};
+    return next.fetch_add(1, std::memory_order_relaxed);
+  }
+};
+
+struct CddsEntity : CddsWaitable
 {
   dds_entity_t enth;
 };
@@ -375,7 +393,7 @@ struct CddsCS
   client_service_id_t id;
 };
 
-struct CddsClient
+struct CddsClient : CddsWaitable
 {
   CddsCS client;
 
@@ -387,19 +405,20 @@ struct CddsClient
   user_callback_data_t user_callback_data;
 };
 
-struct CddsService
+struct CddsService : CddsWaitable
 {
   CddsCS service;
   user_callback_data_t user_callback_data;
 };
 
-struct CddsGuardCondition
+struct CddsGuardCondition : CddsWaitable
 {
   dds_entity_t gcondh;
 };
 
-struct CddsEvent : CddsEntity
+struct CddsCachedEvent
 {
+  uint64_t entity_uid;
   rmw_event_type_t event_type;
 };
 
@@ -410,16 +429,29 @@ struct CddsWaitset
   std::vector<dds_attach_t> trigs;
   size_t nelems;
 
+  /* protects inuse; never held while calling into Cyclone or while taking another lock */
   std::mutex lock;
   bool inuse;
-  std::vector<CddsSubscription *> subs;
-  std::vector<CddsGuardCondition *> gcs;
-  std::vector<CddsClient *> cls;
-  std::vector<CddsService *> srvs;
-  std::vector<CddsEvent> evs;
+
+  /* Cache of what the last rmw_wait attached to waitseth, so that the next one only has to detach
+     and attach entities if it is called with different ones.  Only touched by the thread that has
+     set inuse.
+
+     Deleting an entity does not touch any waitset here, so the cache can outlive the entities in
+     it.  Hence it must never contain a pointer to an entity:
+     - the uids tell whether the current entities are the attached ones.  The caller of rmw_wait
+       has to keep the current entities alive, a deleted one is never among them, and uids are not
+       reused: a cache that contains a deleted entity always differs and is rebuilt.
+     - the DDS handles are used to detach.  dds_delete already detaches the entity from every
+       waitset (also from one that is being waited on), detaching it again fails harmlessly. */
+  std::vector<uint64_t> subs;
+  std::vector<uint64_t> gcs;
+  std::vector<uint64_t> cls;
+  std::vector<uint64_t> srvs;
+  std::vector<CddsCachedEvent> evs;
+  std::vector<dds_entity_t> attached;
 };
 
-static void clean_waitset_caches();
 #if REPORT_BLOCKED_REQUESTS
 static void check_for_blocked_requests(CddsClient & client);
 #endif
@@ -3215,7 +3247,6 @@ static rmw_ret_t destroy_subscription(rmw_subscription_t * subscription)
 {
   rmw_ret_t ret = RMW_RET_OK;
   auto sub = static_cast<CddsSubscription *>(subscription->data);
-  clean_waitset_caches();
   if (dds_delete(sub->rdcondh) < 0) {
     RMW_SET_ERROR_MSG("failed to delete readcondition");
     ret = RMW_RET_ERROR;
@@ -4119,7 +4150,6 @@ static rmw_ret_t destroy_guard_condition(rmw_guard_condition_t * guard_condition
 {
   RET_NULL(guard_condition_handle);
   auto * gcond_impl = static_cast<CddsGuardCondition *>(guard_condition_handle->data);
-  clean_waitset_caches();
   dds_delete(gcond_impl->gcondh);
   delete gcond_impl;
   delete guard_condition_handle;
@@ -4172,7 +4202,7 @@ extern "C" rmw_wait_set_t * rmw_create_wait_set(rmw_context_t * context, size_t 
   {
     std::lock_guard<std::mutex> lock(gcdds().lock);
     // Lazily create dummy guard condition
-    if (gcdds().waitsets.size() == 0) {
+    if (gcdds().waitset_count == 0) {
       if ((gcdds().gc_for_empty_waitset = dds_create_guardcondition(DDS_CYCLONEDDS_HANDLE)) < 0) {
         RMW_SET_ERROR_MSG("failed to create guardcondition for handling empty waitsets");
         goto fail_create_dummy;
@@ -4184,7 +4214,7 @@ extern "C" rmw_wait_set_t * rmw_create_wait_set(rmw_context_t * context, size_t 
       RMW_SET_ERROR_MSG("failed to attach dummy guard condition for blocking on empty waitset");
       goto fail_attach_dummy;
     }
-    gcdds().waitsets.insert(ws);
+    gcdds().waitset_count++;
   }
 
   return wait_set;
@@ -4215,8 +4245,7 @@ extern "C" rmw_ret_t rmw_destroy_wait_set(rmw_wait_set_t * wait_set)
   dds_delete(ws->waitseth);
   {
     std::lock_guard<std::mutex> lock(gcdds().lock);
-    gcdds().waitsets.erase(ws);
-    if (gcdds().waitsets.size() == 0) {
+    if (--gcdds().waitset_count == 0) {
       dds_delete(gcdds().gc_for_empty_waitset);
       gcdds().gc_for_empty_waitset = 0;
     }
@@ -4228,21 +4257,24 @@ extern "C" rmw_ret_t rmw_destroy_wait_set(rmw_wait_set_t * wait_set)
 }
 
 template<typename T>
-static bool require_reattach(const std::vector<T *> & cached, size_t count, void ** ary)
+static bool require_reattach(const std::vector<uint64_t> & cached, size_t count, void ** ary)
 {
   if (ary == nullptr || count == 0) {
     return cached.size() != 0;
   } else if (count != cached.size()) {
     return true;
   } else {
-    return memcmp(
-      static_cast<const void *>(cached.data()), static_cast<void *>(ary),
-      count * sizeof(void *)) != 0;
+    for (size_t i = 0; i < count; ++i) {
+      if (cached[i] != static_cast<const T *>(ary[i])->uid) {
+        return true;
+      }
+    }
+    return false;
   }
 }
 
 static bool require_reattach(
-  const std::vector<CddsEvent> & cached, rmw_events_t * events)
+  const std::vector<CddsCachedEvent> & cached, rmw_events_t * events)
 {
   if (events == nullptr || events->event_count == 0) {
     return cached.size() != 0;
@@ -4251,8 +4283,8 @@ static bool require_reattach(
   } else {
     for (size_t i = 0; i < events->event_count; ++i) {
       rmw_event_t * current_event = static_cast<rmw_event_t *>(events->events[i]);
-      CddsEvent c = cached.at(i);
-      if (c.enth != static_cast<CddsEntity *>(current_event->data)->enth ||
+      const CddsCachedEvent & c = cached.at(i);
+      if (c.entity_uid != static_cast<CddsEntity *>(current_event->data)->uid ||
         c.event_type != current_event->event_type)
       {
         return true;
@@ -4264,38 +4296,22 @@ static bool require_reattach(
 
 static void waitset_detach(CddsWaitset * ws)
 {
-  for (auto && x : ws->subs) {
-    dds_waitset_detach(ws->waitseth, x->rdcondh);
+  for (auto && h : ws->attached) {
+    dds_waitset_detach(ws->waitseth, h);
   }
-  for (auto && x : ws->gcs) {
-    dds_waitset_detach(ws->waitseth, x->gcondh);
-  }
-  for (auto && x : ws->srvs) {
-    dds_waitset_detach(ws->waitseth, x->service.sub->rdcondh);
-  }
-  for (auto && x : ws->cls) {
-    dds_waitset_detach(ws->waitseth, x->client.sub->rdcondh);
-  }
+  ws->attached.resize(0);
   ws->subs.resize(0);
   ws->gcs.resize(0);
   ws->srvs.resize(0);
   ws->cls.resize(0);
+  ws->evs.resize(0);
   ws->nelems = 0;
 }
 
-static void clean_waitset_caches()
+static void waitset_attach(CddsWaitset * ws, dds_entity_t handle, size_t index)
 {
-  /* Called whenever a subscriber, guard condition, service or client is deleted (as these may
-     have been cached in a waitset), and drops all cached entities from all waitsets (just to keep
-     life simple). I'm assuming one is not allowed to delete an entity while it is still being
-     used ... */
-  std::lock_guard<std::mutex> lock(gcdds().lock);
-  for (auto && ws : gcdds().waitsets) {
-    std::lock_guard<std::mutex> wslock(ws->lock);
-    if (!ws->inuse) {
-      waitset_detach(ws);
-    }
-  }
+  ws->attached.push_back(handle);
+  dds_waitset_attach(ws->waitseth, handle, static_cast<dds_attach_t>(index));
 }
 
 static rmw_ret_t gather_event_entities(
@@ -4384,82 +4400,82 @@ extern "C" rmw_ret_t rmw_wait(
     ws->inuse = true;
   }
 
-  if (require_reattach(
+  if (require_reattach<CddsSubscription>(
       ws->subs, subs ? subs->subscriber_count : 0,
       subs ? subs->subscribers : nullptr) ||
-    require_reattach(
+    require_reattach<CddsGuardCondition>(
       ws->gcs, gcs ? gcs->guard_condition_count : 0,
       gcs ? gcs->guard_conditions : nullptr) ||
-    require_reattach(ws->srvs, srvs ? srvs->service_count : 0, srvs ? srvs->services : nullptr) ||
-    require_reattach(ws->cls, cls ? cls->client_count : 0, cls ? cls->clients : nullptr) ||
+    require_reattach<CddsService>(
+      ws->srvs, srvs ? srvs->service_count : 0,
+      srvs ? srvs->services : nullptr) ||
+    require_reattach<CddsClient>(
+      ws->cls, cls ? cls->client_count : 0,
+      cls ? cls->clients : nullptr) ||
     require_reattach(ws->evs, evs))
   {
     size_t nelems = 0;
     waitset_detach(ws);
 
     // Attach subscriptions
-    ws->subs.resize(0);
     if (subs) {
       ws->subs.reserve(subs->subscriber_count);
       for (size_t i = 0; i < subs->subscriber_count; i++) {
         auto x = static_cast<CddsSubscription *>(subs->subscribers[i]);
-        ws->subs.push_back(x);
-        dds_waitset_attach(ws->waitseth, x->rdcondh, nelems++);
+        ws->subs.push_back(x->uid);
+        waitset_attach(ws, x->rdcondh, nelems++);
       }
     }
 
     // Attach guard conditions
-    ws->gcs.resize(0);
     if (gcs) {
       ws->gcs.reserve(gcs->guard_condition_count);
       for (size_t i = 0; i < gcs->guard_condition_count; i++) {
         auto x = static_cast<CddsGuardCondition *>(gcs->guard_conditions[i]);
-        ws->gcs.push_back(x);
-        dds_waitset_attach(ws->waitseth, x->gcondh, nelems++);
+        ws->gcs.push_back(x->uid);
+        waitset_attach(ws, x->gcondh, nelems++);
       }
     }
 
     // Attach service servers
-    ws->srvs.resize(0);
     if (srvs) {
       ws->srvs.reserve(srvs->service_count);
       for (size_t i = 0; i < srvs->service_count; i++) {
         auto x = static_cast<CddsService *>(srvs->services[i]);
-        ws->srvs.push_back(x);
-        dds_waitset_attach(ws->waitseth, x->service.sub->rdcondh, nelems++);
+        ws->srvs.push_back(x->uid);
+        waitset_attach(ws, x->service.sub->rdcondh, nelems++);
       }
     }
 
     // Attach service clients
-    ws->cls.resize(0);
     if (cls) {
       ws->cls.reserve(cls->client_count);
       for (size_t i = 0; i < cls->client_count; i++) {
         auto x = static_cast<CddsClient *>(cls->clients[i]);
-        ws->cls.push_back(x);
-        dds_waitset_attach(ws->waitseth, x->client.sub->rdcondh, nelems++);
+        ws->cls.push_back(x->uid);
+        waitset_attach(ws, x->client.sub->rdcondh, nelems++);
       }
     }
 
     // Attach events
-    ws->evs.resize(0);
     if (evs) {
       std::unordered_set<dds_entity_t> event_entities;
       rmw_ret_t ret_code = gather_event_entities(evs, event_entities);
       if (ret_code != RMW_RET_OK) {
+        // drop the incomplete cache and release the waitset
+        waitset_detach(ws);
+        std::lock_guard<std::mutex> lock(ws->lock);
+        ws->inuse = false;
         return ret_code;
       }
       for (auto e : event_entities) {
-        dds_waitset_attach(ws->waitseth, e, nelems);
-        nelems++;
+        waitset_attach(ws, e, nelems++);
       }
       ws->evs.reserve(evs->event_count);
       for (size_t i = 0; i < evs->event_count; i++) {
         auto current_event = static_cast<rmw_event_t *>(evs->events[i]);
-        CddsEvent ev;
-        ev.enth = static_cast<CddsEntity *>(current_event->data)->enth;
-        ev.event_type = current_event->event_type;
-        ws->evs.push_back(ev);
+        ws->evs.push_back(
+          {static_cast<CddsEntity *>(current_event->data)->uid, current_event->event_type});
       }
     }
 
@@ -4525,6 +4541,9 @@ extern "C" rmw_ret_t rmw_wait(
     // Detach service clients
     if (cls) {
       for (size_t i = 0; i < cls->client_count; i++) {
+#if REPORT_BLOCKED_REQUESTS
+        check_for_blocked_requests(*static_cast<CddsClient *>(cls->clients[i]));
+#endif
         if (ws->trigs[trig_idx] == static_cast<dds_attach_t>(nelems)) {
           trig_idx++;
         } else {
@@ -4536,12 +4555,6 @@ extern "C" rmw_ret_t rmw_wait(
 
     handle_active_events(evs);
   }
-
-#if REPORT_BLOCKED_REQUESTS
-  for (auto const & c : ws->cls) {
-    check_for_blocked_requests(*c);
-  }
-#endif
 
   {
     std::lock_guard<std::mutex> lock(ws->lock);
@@ -5226,7 +5239,6 @@ extern "C" rmw_ret_t rmw_destroy_client(rmw_node_t * node, rmw_client_t * client
     client, client->implementation_identifier, eclipse_cyclonedds_identifier,
     return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
   auto info = static_cast<CddsClient *>(client->data);
-  clean_waitset_caches();
 
   // Update graph
   auto common = &node->context->impl->common;
@@ -5319,7 +5331,6 @@ extern "C" rmw_ret_t rmw_destroy_service(rmw_node_t * node, rmw_service_t * serv
     service, service->implementation_identifier, eclipse_cyclonedds_identifier,
     return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
   auto info = static_cast<CddsService *>(service->data);
-  clean_waitset_caches();
 
   // Update graph
   auto common = &node->context->impl->common;
