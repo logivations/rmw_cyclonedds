@@ -29,8 +29,8 @@ every wait set of the process and dropped its cache (`clean_waitset_caches`), be
 held pointers to entities. The caches now hold unique numbers and DDS handles, nothing in them can
 dangle, and no wait set has to be visited. This also closes the use-after-free of
 ros2/rmw_cyclonedds#563 (upstream PR #648, still open as of 2026-12, fixes only that and keeps
-the walk) and contains the detaching of event entities (upstream #632, on the jazzy branch after 2.2.4). When one of
-them comes in through a sync with upstream, keep the version of this patch.
+the walk) and contains the detaching of event entities (upstream #632, on the jazzy branch after
+2.2.4). When one of them comes in through a sync with upstream, keep the version of this patch.
 
 ## rmw_cyclonedds_deserialize_error_reset.patch
 
