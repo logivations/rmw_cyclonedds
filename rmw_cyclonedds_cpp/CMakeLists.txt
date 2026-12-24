@@ -127,6 +127,13 @@ register_rmw_implementation(
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
   ament_lint_auto_find_test_dependencies()
+
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_graph_publish test/test_graph_publish.cpp)
+  if(TARGET test_graph_publish)
+    target_link_libraries(test_graph_publish
+      rmw_cyclonedds_cpp rcutils::rcutils rmw::rmw rmw_dds_common::rmw_dds_common_library)
+  endif()
 endif()
 
 ament_package()

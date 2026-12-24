@@ -30,6 +30,17 @@ C++ (rclcpp) message, e.g. each `bitbots_tf_buffer` lookup from python. The
 patch resets it like `get_typesupport()` does (RTDTK-392). Rolling no longer has
 this: its `rmw_deserialize` goes through `make_message_value_type()`, which resets.
 
+## Merged graph messages (`src/graph_publisher.hpp`, no patch file)
+
+`rmw_dds_common` publishes the complete node and endpoint list of the process on
+`ros_discovery_info` for every endpoint that is created or destroyed, so the cost
+grows with the square of the number of endpoints (12,000 in our `amr_container`).
+`GraphPublisher` still sends the first change after a quiet period at once and merges
+bursts: the next message waits 10 us per endpoint of the last one, at most 100 ms, and
+is sent by the existing discovery thread. Below 100 endpoints nothing is delayed.
+Neither rmw_cyclonedds, rmw_dds_common nor rmw_fastrtps had this in rolling as of
+2026-12.
+
 ## How the patches are applied (the proper path)
 
 The patches are carried as a fork: `logivations/rmw_cyclonedds`, branch

@@ -94,6 +94,7 @@
 #include "serdes.hpp"
 #include "serdata.hpp"
 #include "demangle.hpp"
+#include "graph_publisher.hpp"
 
 using namespace std::literals::chrono_literals;
 
@@ -266,6 +267,7 @@ struct CddsDomain
 struct rmw_context_impl_s
 {
   rmw_dds_common::Context common;
+  GraphPublisher graph_publisher;
   dds_domainid_t domain_id;
   dds_entity_t ppant;
   rmw_gid_t ppant_gid;
@@ -972,6 +974,13 @@ static void handle_DCPSPublication(dds_entity_t reader, void * arg)
   handle_builtintopic_endpoint(reader, impl, false);
 }
 
+static void handle_wake_up(dds_entity_t guard_condition, void * arg)
+{
+  static_cast<void>(arg);
+  bool triggered;
+  static_cast<void>(dds_take_guardcondition(guard_condition, &triggered));
+}
+
 static void discovery_thread(rmw_context_impl_t * impl)
 {
   const CddsSubscription * sub = static_cast<const CddsSubscription *>(impl->common.sub->data);
@@ -990,14 +999,14 @@ static void discovery_thread(rmw_context_impl_t * impl)
      freakishness that is involved and works, too. */
   std::vector<std::pair<dds_entity_t,
     std::function<void(dds_entity_t, rmw_context_impl_t *)>>> entries = {
-    {gc->gcondh, nullptr},
+    {gc->gcondh, handle_wake_up},
     {sub->enth, handle_ParticipantEntitiesInfo},
     {impl->rd_participant, handle_DCPSParticipant},
     {impl->rd_subscription, handle_DCPSSubscription},
     {impl->rd_publication, handle_DCPSPublication},
   };
   for (size_t i = 0; i < entries.size(); i++) {
-    if (entries[i].second != nullptr &&
+    if (entries[i].first != gc->gcondh &&
       dds_set_status_mask(entries[i].first, DDS_DATA_AVAILABLE_STATUS) < 0)
     {
       RCUTILS_SAFE_FWRITE_TO_STDERR(
@@ -1014,17 +1023,20 @@ static void discovery_thread(rmw_context_impl_t * impl)
     }
   }
   std::vector<dds_attach_t> xs(5);
+  impl->graph_publisher.start_deferring();
+  RCPPUTILS_SCOPE_EXIT(impl->graph_publisher.stop_deferring(impl->common.pub));
   while (impl->common.thread_is_running.load()) {
+    const auto send_graph_in = impl->graph_publisher.send_pending(impl->common.pub);
+    const dds_duration_t timeout =
+      send_graph_in.count() < 0 ? DDS_INFINITY : dds_duration_t(send_graph_in.count());
     dds_return_t n;
-    if ((n = dds_waitset_wait(ws, xs.data(), xs.size(), DDS_INFINITY)) < 0) {
+    if ((n = dds_waitset_wait(ws, xs.data(), xs.size(), timeout)) < 0) {
       RCUTILS_SAFE_FWRITE_TO_STDERR(
         "ros discovery info listener thread: wait failed, will shutdown ...\n");
       return;
     }
     for (int32_t i = 0; i < n; i++) {
-      if (entries[xs[i]].second) {
-        entries[xs[i]].second(entries[xs[i]].first, impl);
-      }
+      entries[xs[i]].second(entries[xs[i]].first, impl);
     }
   }
   dds_delete(ws);
@@ -1431,11 +1443,15 @@ rmw_context_impl_s::init(rmw_init_options_t * options, size_t domain_id)
     this->clean_up();
     return RMW_RET_ERROR;
   }
-  this->common.publish_callback = [](const rmw_publisher_t * pub, const void * msg) {
-      return rmw_publish(
-        pub,
-        msg,
-        nullptr);
+  this->common.publish_callback = [this](const rmw_publisher_t * pub, const void * msg) {
+      return this->graph_publisher.update(
+        pub, *static_cast<const ParticipantEntitiesInfo *>(msg),
+        [this] {
+          if (RMW_RET_OK != rmw_trigger_guard_condition(this->common.listener_thread_gc)) {
+            // cannot happen with a valid guard condition; sent with the next discovery event then
+            rmw_reset_error();
+          }
+        });
     };
 
   rmw_subscription_options_t subscription_options = rmw_get_default_subscription_options();
