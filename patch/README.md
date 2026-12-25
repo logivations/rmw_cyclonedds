@@ -30,6 +30,21 @@ C++ (rclcpp) message, e.g. each `bitbots_tf_buffer` lookup from python. The
 patch resets it like `get_typesupport()` does (RTDTK-392). Rolling no longer has
 this: its `rmw_deserialize` goes through `make_message_value_type()`, which resets.
 
+## rmw_cyclonedds_service_available_without_graph_walk.patch
+
+`rmw_service_server_is_available` (behind `service_is_ready()` and `wait_for_service()`)
+counted the readers of the request topic and the writers of the response topic in the graph
+cache before it looked at the client's own matched endpoints. Both counts visit every endpoint
+of the ROS graph: 2.2 to 2.6 ms per call on an AMR with 12,000 endpoints. The patch removes
+them (jazzy 2.2.3 and rolling as of 2026-12 have them).
+
+They came with the one-participant-per-context change (ros2/rmw_cyclonedds#145), which replaced
+the check of the matched endpoints by them by accident; #190 brought that check back behind
+them. They guard nothing: Cyclone DDS publishes an endpoint to the graph cache's reader before
+it matches it and makes it unavailable to both at the same moment when it goes, but the cache
+is updated by another thread. So the matched endpoints say "no server" at least as early, and
+"server" at most the delay of that thread earlier, when requests already reach the server.
+
 ## How the patches are applied (the proper path)
 
 The patches are carried as a fork: `logivations/rmw_cyclonedds`, branch
@@ -41,9 +56,9 @@ built into `/code/ros2_ws` during the docker image build and its
 normal workspace overlay. The `.patch` files are the source of truth if the fork
 branch ever needs to be recreated (apply them in the order listed here).
 
-Remove the fork from the `.repos` file once both are fixed upstream in
-ros2/rmw_cyclonedds (check `rmw_take_response_request` and `rmw_deserialize` in
-rmw_cyclonedds_cpp/src/rmw_node.cpp).
+Remove the fork from the `.repos` file once all are fixed upstream in
+ros2/rmw_cyclonedds (check `rmw_take_response_request`, `rmw_deserialize` and
+`rmw_service_server_is_available` in rmw_cyclonedds_cpp/src/rmw_node.cpp).
 
 ## Site hotfix without an image rebuild
 
@@ -56,6 +71,7 @@ git clone -b jazzy https://github.com/ros2/rmw_cyclonedds.git
 cd rmw_cyclonedds && git checkout 54fbce9   # 2.2.3 == version in /opt/ros/jazzy
 git apply /code/deep_cv/patches/rmw_cyclonedds_take_response_leak.patch
 git apply /code/deep_cv/patches/rmw_cyclonedds_deserialize_error_reset.patch
+git apply /code/deep_cv/patches/rmw_cyclonedds_service_available_without_graph_walk.patch
 cd /code/rmw_patch_ws
 export CMAKE_PREFIX_PATH=/opt/ros/jazzy/install
 export AMENT_PREFIX_PATH=/opt/ros/jazzy/install

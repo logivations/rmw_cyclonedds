@@ -1,0 +1,63 @@
+--- a/rmw_cyclonedds_cpp/src/rmw_node.cpp
++++ b/rmw_cyclonedds_cpp/src/rmw_node.cpp
+@@ -5450,28 +5450,6 @@ extern "C" rmw_ret_t rmw_get_service_names_and_types(
+     sntyp);
+ }
+ 
+-static rmw_ret_t get_topic_name(dds_entity_t endpoint_handle, std::string & name)
+-{
+-  std::vector<char> tmp(128);
+-  dds_return_t rc = dds_get_name(dds_get_topic(endpoint_handle), tmp.data(), tmp.size());
+-  if (rc > 0 && static_cast<size_t>(rc) >= tmp.size()) {
+-    // topic name is too long for the buffer, but now we know how long it is
+-    tmp.resize(static_cast<size_t>(rc) + 1);
+-    rc = dds_get_name(dds_get_topic(endpoint_handle), tmp.data(), tmp.size());
+-  }
+-  if (rc < 0) {
+-    return RMW_RET_ERROR;
+-  } else if (static_cast<size_t>(rc) >= tmp.size()) {
+-    // topic names can't change, so the topic must have been deleted and the
+-    // handle reused for something with a longer name (which is exceedingly
+-    // unlikely), and so it really is an error
+-    return RMW_RET_ERROR;
+-  }
+-
+-  name = std::string(tmp.begin(), tmp.begin() + rc);
+-  return RMW_RET_OK;
+-}
+-
+ static rmw_ret_t check_for_service_reader_writer(const CddsCS & client, bool * is_available)
+ {
+   std::vector<dds_instance_handle_t> rds, wrs;
+@@ -5532,28 +5510,10 @@ extern "C" rmw_ret_t rmw_service_server_is_available(
+   *is_available = false;
+ 
+   auto info = static_cast<CddsClient *>(client->data);
+-  auto common_context = &node->context->impl->common;
+ 
+-  std::string sub_topic_name, pub_topic_name;
+-  if (get_topic_name(info->client.pub->enth, pub_topic_name) < 0 ||
+-    get_topic_name(info->client.sub->enth, sub_topic_name) < 0)
+-  {
+-    RMW_SET_ERROR_MSG("rmw_service_server_is_available: failed to get topic names");
+-    return RMW_RET_ERROR;
+-  }
+-
+-  size_t number_of_request_subscribers = 0;
+-  rmw_ret_t ret =
+-    common_context->graph_cache.get_reader_count(pub_topic_name, &number_of_request_subscribers);
+-  if (ret != RMW_RET_OK || 0 == number_of_request_subscribers) {
+-    return ret;
+-  }
+-  size_t number_of_response_publishers = 0;
+-  ret =
+-    common_context->graph_cache.get_writer_count(sub_topic_name, &number_of_response_publishers);
+-  if (ret != RMW_RET_OK || 0 == number_of_response_publishers) {
+-    return ret;
+-  }
++  // Only the client's own matched endpoints decide. The graph cache is filled from the same
++  // discovery data by another thread, so it cannot tell more, and counting the endpoints of a
++  // topic in it visits every endpoint of the ROS graph.
+   return check_for_service_reader_writer(info->client, is_available);
+ }
+ 
