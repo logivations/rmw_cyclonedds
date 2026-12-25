@@ -125,6 +125,14 @@ register_rmw_implementation(
   "cpp:rosidl_typesupport_cpp:rosidl_typesupport_introspection_cpp")
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_on_new_message_callback test/test_on_new_message_callback.cpp)
+  if(TARGET test_on_new_message_callback)
+    target_link_libraries(test_on_new_message_callback
+      rmw_cyclonedds_cpp rcutils::rcutils rmw::rmw rmw_dds_common::rmw_dds_common_library
+      rosidl_typesupport_cpp::rosidl_typesupport_cpp)
+  endif()
+
   find_package(ament_lint_auto REQUIRED)
   ament_lint_auto_find_test_dependencies()
 
