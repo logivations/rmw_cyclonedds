@@ -1,5 +1,14 @@
 # Local patches for third-party components
 
+## Events for messages waiting on a KEEP_ALL subscription (upstream commit, no patch file)
+
+Cherry-pick of ros2/rmw_cyclonedds#584 (`6b51c41`; jazzy has it as `b70b71b`, #637, after
+2.2.4), so it drops out with the next sync from upstream. Setting the new message callback
+reports the messages that are already waiting, clipped to the QoS depth. The depth of a
+KEEP_ALL reader reads 0, so they gave no event, and an events executor, which takes one
+message per event, stayed that many messages behind for good. rosbag2 subscribes KEEP_ALL
+when a publisher offers depth 1: the recorder logged such topics whole messages late.
+
 ## rmw_cyclonedds_take_response_leak.patch
 
 Fixes a native memory leak in `rmw_cyclonedds_cpp` (`rmw_take_response_request`,
